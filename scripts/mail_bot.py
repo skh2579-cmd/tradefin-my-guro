@@ -18,6 +18,7 @@ import html
 import json
 import re
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email import policy
@@ -325,8 +326,21 @@ def process(mail: dict, contacts: dict, answer: dict | None, fail: str, use_ai: 
 
 
 # ---------------------------------------------------------------- 결과
+MAIL_FIELDS = ["file", "sha256", "buyer_id", "buyer_name", "subject", "signals", "total", "status", "tier",
+               "injection", "label", "callback", "action", "notes", "ai_note", "model"]
+SIGNAL_FIELDS = ["no", "name", "score", "by", "evidence", "detail"]
+
+
+def canonical(r: dict) -> dict:
+    """장부(키 순 정렬)에서 온 결과도 새로 판정한 결과와 같은 필드 순서로 — 같은 입력이면 같은 바이트."""
+    out = {k: r[k] for k in MAIL_FIELDS}
+    out["signals"] = [{k: s[k] for k in SIGNAL_FIELDS} for s in r["signals"]]
+    return out
+
+
 def write_outputs(out_dir: Path, results: list[dict], use_ai: bool, model: str) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
+    results = [canonical(r) for r in results]
     count = {k: sum(r["status"] == k for r in results) for k in ("멈춤", "확인", "기록")}
     data = {"engine": "ai" if use_ai else "no-ai", "model": model if use_ai else "", "count": count, "mails": results}
     (out_dir / "mail_risk.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -456,6 +470,34 @@ def write_board(out_dir: Path, results: list[dict], count: dict, new_count: int,
     return path
 
 
+# ---------------------------------------------------------------- 5. 장부 · 실행 기록
+LOG = OUT_AI / "mail_log.csv"
+LOG_COLUMNS = ["run_at", "engine", "new", "ai_calls", "stop", "check", "log", "seconds"]
+
+
+def load_ledger(out_dir: Path) -> dict[str, dict]:
+    path = out_dir / "mail_ledger.json"
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_ledger(out_dir: Path, ledger: dict[str, dict]) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(ledger, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    (out_dir / "mail_ledger.json").write_text(text, encoding="utf-8")
+
+
+def append_log(run_at: str, engine: str, new: int, ai_calls: int, count: dict, seconds: float) -> None:
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    first = not LOG.is_file()
+    with LOG.open("a", encoding="utf-8-sig" if first else "utf-8", newline="") as f:
+        w = csv.writer(f)
+        if first:
+            w.writerow(LOG_COLUMNS)
+        w.writerow([run_at, engine, new, ai_calls, count["멈춤"], count["확인"], count["기록"], f"{seconds:.1f}"])
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -467,25 +509,44 @@ def main() -> int:
     args = ap.parse_args()
     use_ai = not args.no_ai
 
+    started = time.perf_counter()
+    run_at = datetime.now(KST).strftime("%Y-%m-%dT%H:%M:%S%z")
+    out_dir = OUT_AI if use_ai else OUT_NO_AI
     contacts, profiles = load_csv(CONTACTS), load_csv(PROFILE)
     mails = [read_mail(p, contacts, profiles) for p in inbox_files()]
 
-    answers: list[tuple[dict | None, str]] = [(None, "")] * len(mails)
+    # 5. 장부 — 그 엔진의 장부에 sha256이 없는 메일만 새 메일로 판정한다
+    ledger = load_ledger(out_dir)
+    new_mails = [m for m in mails if m["sha256"] not in ledger]
+    answers: list[tuple[dict | None, str]] = [(None, "")] * len(new_mails)
     ai_calls = 0
-    if use_ai and mails:
+    if use_ai and new_mails:
         with ThreadPoolExecutor(max_workers=3) as pool:
-            answers = list(pool.map(lambda m: ask_ai(m, args.model), mails))
-        ai_calls = len(mails)
+            answers = list(pool.map(lambda m: ask_ai(m, args.model), new_mails))
+        ai_calls = len(new_mails)
+    for m, (a, f) in zip(new_mails, answers):
+        r = process(m, contacts, a, f, use_ai, args.model)
+        if use_ai and a is None:
+            m["result"] = r  # AI 호출 실패 — 장부에 넣지 않는다(다음 실행에 다시 묻는다)
+        else:
+            ledger[m["sha256"]] = r
+    results = []
+    for m in mails:
+        r = m.get("result") or dict(ledger[m["sha256"]])
+        r["file"] = m["file"]  # 같은 내용이 다른 이름으로 와도 지금 이름으로
+        results.append(r)
 
-    results = [process(m, contacts, a, f, use_ai, args.model) for m, (a, f) in zip(mails, answers)]
-    out_dir = OUT_AI if use_ai else OUT_NO_AI
+    save_ledger(out_dir, ledger)
     count = write_outputs(out_dir, results, use_ai, args.model)
-    write_board(out_dir, results, count, len(results), use_ai, args.model)  # 장부(5절) 전에는 모두 새 메일
+    write_board(out_dir, results, count, len(new_mails), use_ai, args.model)
+    fingerprint = hashlib.sha256((out_dir / "mail_risk.json").read_bytes()).hexdigest()[:12]
+    append_log(run_at, "ai" if use_ai else "no-ai", len(new_mails), ai_calls, count, time.perf_counter() - started)
 
     for r in results:
         nos = ",".join(str(s["no"]) for s in r["signals"]) or "-"
         print(f"{r['file']} · {r['buyer_id']} · {r['total']}점 · {r['status']} · 신호 {nos}")
-    print(f"새 메일 {len(results)}통 · AI 호출 {ai_calls}번 · 멈춤 {count['멈춤']} · 확인 {count['확인']} · 기록 {count['기록']}")
+    print(f"새 메일 {len(new_mails)}통 · AI 호출 {ai_calls}번 · 멈춤 {count['멈춤']} · 확인 {count['확인']} · 기록 {count['기록']}")
+    print(f"결과 지문 {fingerprint}")
     return 0
 
 
